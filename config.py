@@ -57,8 +57,12 @@ DETECTOR_BACKEND     = "ssd"       # "ssd" (TF Hub COCO) | "yolo" (custom Ultral
 YOLO_MODEL_PATH      = os.path.join(MODELS_DIR, "emergency_yolo.pt")
 YOLO_EMERGENCY_CLASSES = {
     "ambulance": "ambulance",
+    "ambulance_on": "ambulance",
+    "ambulance_off": "ambulance",
     "fire_truck": "fire_truck",
     "firetruck": "fire_truck",
+    "firetruck_on": "fire_truck",
+    "firetruck_off": "fire_truck",
     "fire truck": "fire_truck",
 }
 CONFIDENCE_THRESHOLD = 0.45   # minimum score to show a detection

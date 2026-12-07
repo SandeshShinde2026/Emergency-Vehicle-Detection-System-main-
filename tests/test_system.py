@@ -399,6 +399,12 @@ class DetectorAndClassifierTests(unittest.TestCase):
         finally:
             self.fake_tess.image_to_string.side_effect = None
 
+        # Check Roboflow class names map properly in YOLO_EMERGENCY_CLASSES
+        self.assertEqual(config.YOLO_EMERGENCY_CLASSES["ambulance_on"], "ambulance")
+        self.assertEqual(config.YOLO_EMERGENCY_CLASSES["ambulance_off"], "ambulance")
+        self.assertEqual(config.YOLO_EMERGENCY_CLASSES["firetruck_on"], "fire_truck")
+        self.assertEqual(config.YOLO_EMERGENCY_CLASSES["firetruck_off"], "fire_truck")
+
         # Hysteresis holds emergency status when OCR/colour briefly drops on moved box
         clf_hold = self.classifier_mod.EmergencyClassifier()
         det_yolo = self.detector.Detection(
