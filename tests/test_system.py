@@ -75,6 +75,7 @@ def _make_fake_numpy_and_cv2():
     fake_cv2.Canny = lambda gray, lo, hi: FakeArray(gray.shape[:2])
     fake_cv2.GaussianBlur = lambda gray, k, s: gray
     fake_cv2.threshold = lambda img, a, b, c: (0, img)
+    fake_cv2.createCLAHE = lambda clipLimit=2.0, tileGridSize=(8, 8): types.SimpleNamespace(apply=lambda g: g)
     fake_cv2.rectangle = MagicMock()
     fake_cv2.circle = MagicMock()
     fake_cv2.putText = MagicMock()
@@ -208,6 +209,7 @@ class DetectorAndClassifierTests(unittest.TestCase):
 
     def test_ocr_cache_and_frame_budget(self):
         self.fake_tess.image_to_string.reset_mock()
+        self.fake_tess.image_to_string.side_effect = None
         self.fake_tess.image_to_string.return_value = "108 AMBULANCE"
 
         clf = self.classifier_mod.EmergencyClassifier()
@@ -270,23 +272,25 @@ class DetectorAndClassifierTests(unittest.TestCase):
             orig_thresh = config.EMERGENCY_SCORE_THRESHOLD
             try:
                 config.EMERGENCY_SCORE_THRESHOLD = 0.99
-                clf.begin_frame()
-                res_blocked = clf.classify(frame, det)
+                clf_blocked = self.classifier_mod.EmergencyClassifier()
+                clf_blocked.begin_frame()
+                res_blocked = clf_blocked.classify(frame, det)
                 self.assertFalse(res_blocked.is_emergency)
                 self.assertEqual(res_blocked.vehicle_type, "normal")
             finally:
                 config.EMERGENCY_SCORE_THRESHOLD = orig_thresh
 
         # Solid green car (> GREEN_CROSS_MAX_RATIO) should not receive green-cross credit
+        clf_green = self.classifier_mod.EmergencyClassifier()
         with patch.object(
-            clf,
+            clf_green,
             "_colour_ratio",
             side_effect=lambda _h, l1, _u1, _t, lower2=None, upper2=None: (
                 0.70 if l1 == config.GREEN_CROSS_LOWER else 0.0
             ),
         ):
-            clf.begin_frame()
-            res_green_car = clf.classify(frame, det)
+            clf_green.begin_frame()
+            res_green_car = clf_green.classify(frame, det)
             self.assertFalse(res_green_car.is_emergency)
 
     def test_signal_position_configuration(self):
@@ -314,6 +318,105 @@ class DetectorAndClassifierTests(unittest.TestCase):
         self.assertTrue(is_live_cam)
         self.assertTrue(is_live_rtsp)
         self.assertFalse(is_live_file)
+
+    def test_indian_ambulance_scoring_and_false_positive_guards(self):
+        self.fake_tess.image_to_string.reset_mock()
+        self.fake_tess.image_to_string.return_value = ""
+        clf = self.classifier_mod.EmergencyClassifier()
+        frame = self.FakeArray((480, 640, 3))
+        det = self.detector.Detection(8, "truck", 0.79, (0.1, 0.1, 0.5, 0.5), (100, 100, 260, 228))
+
+        # Mirrors real Force Traveller ambulance from user screenshot (white + red/yellow/orange)
+        def ambulance_ratios(_hsv, lower1, _u1, _t, lower2=None, upper2=None):
+            if lower1 == config.WHITE_LOWER:
+                return 0.28
+            if lower1 == config.NEAR_WHITE_LOWER:
+                return 0.43
+            if lower1 == config.ORANGE_LOWER:
+                return 0.09
+            if lower1 == config.RED_LOWER1:
+                return 0.05
+            if lower1 == config.YELLOW_LOWER:
+                return 0.10
+            return 0.0
+
+        with patch.object(clf, "_colour_ratio", side_effect=ambulance_ratios):
+            clf.begin_frame()
+            res = clf.classify(frame, det)
+            self.assertTrue(res.is_emergency)
+            self.assertEqual(res.vehicle_type, "ambulance")
+
+        # Plain white sedan (no emergency colours) must stay normal
+        clf_white = self.classifier_mod.EmergencyClassifier()
+        with patch.object(
+            clf_white,
+            "_colour_ratio",
+            side_effect=lambda _h, l1, _u1, _t, lower2=None, upper2=None: (
+                0.70 if l1 in (config.WHITE_LOWER, config.NEAR_WHITE_LOWER) else 0.0
+            ),
+        ):
+            clf_white.begin_frame()
+            res_car = clf_white.classify(frame, det)
+            self.assertFalse(res_car.is_emergency)
+
+        # Solid yellow bus/taxi (no white body) must not classify as ambulance
+        clf_yellow = self.classifier_mod.EmergencyClassifier()
+        with patch.object(
+            clf_yellow,
+            "_colour_ratio",
+            side_effect=lambda _h, l1, _u1, _t, lower2=None, upper2=None: (
+                0.80 if l1 == config.YELLOW_LOWER else 0.0
+            ),
+        ):
+            clf_yellow.begin_frame()
+            res_bus = clf_yellow.classify(frame, det)
+            self.assertNotEqual(res_bus.vehicle_type, "ambulance")
+
+    def test_mirrored_ocr_keyword_miss_retry_and_hysteresis(self):
+        self.fake_tess.image_to_string.reset_mock()
+        # Frame 1 miss, Frame 2 miss (within miss TTL=2), Frame 3 retries and sees mirrored hood text
+        self.fake_tess.image_to_string.side_effect = ["", "ECNALUBMA"]
+        try:
+            clf = self.classifier_mod.EmergencyClassifier()
+            frame = self.FakeArray((480, 640, 3))
+            det = self.detector.Detection(8, "truck", 0.80, (0.1, 0.1, 0.5, 0.5), (100, 100, 260, 220))
+
+            with patch.object(clf, "_colour_ratio", return_value=0.0):
+                clf.begin_frame()
+                res1 = clf.classify(frame, det)
+                self.assertFalse(res1.is_emergency)
+
+                clf.begin_frame()
+                res2 = clf.classify(frame, det)  # cached miss -> no Tesseract call
+                self.assertFalse(res2.is_emergency)
+                self.assertEqual(self.fake_tess.image_to_string.call_count, 1)
+
+                clf.begin_frame()  # miss TTL=2 expired -> retries OCR and hits ECNALUBMA
+                res3 = clf.classify(frame, det)
+                self.assertTrue(res3.is_emergency)
+                self.assertEqual(res3.vehicle_type, "ambulance")
+                self.assertEqual(self.fake_tess.image_to_string.call_count, 2)
+        finally:
+            self.fake_tess.image_to_string.side_effect = None
+
+        # Hysteresis holds emergency status when OCR/colour briefly drops on moved box
+        clf_hold = self.classifier_mod.EmergencyClassifier()
+        det_yolo = self.detector.Detection(
+            4, "ambulance", 0.91, (0.1, 0.1, 0.5, 0.5), (100, 100, 260, 220),
+            emergency_hint="ambulance",
+        )
+        clf_hold.begin_frame()
+        res_direct = clf_hold.classify(frame, det_yolo)
+        self.assertTrue(res_direct.is_emergency)
+        self.assertEqual(res_direct.vehicle_type, "ambulance")
+
+        # Next frame without hint and zero colours stays held by hysteresis
+        det_dip = self.detector.Detection(8, "truck", 0.70, (0.1, 0.1, 0.5, 0.5), (102, 102, 262, 222))
+        with patch.object(clf_hold, "_colour_ratio", return_value=0.0):
+            clf_hold.begin_frame()
+            res_held = clf_hold.classify(frame, det_dip)
+            self.assertTrue(res_held.is_emergency)
+            self.assertEqual(res_held.vehicle_type, "ambulance")
 
 
 if __name__ == "__main__":

@@ -21,8 +21,10 @@ TESSERACT_CMD = "/opt/homebrew/bin/tesseract"   # macOS Homebrew path
 
 # Keywords that instantly confirm an emergency vehicle (case-insensitive)
 # Partial match is used – e.g. "AMBUL" catches misspelled/partial reads
+# Includes mirrored hood lettering ("ECNALUBMA") common on ambulances
 AMBULANCE_TEXT_KEYWORDS = [
-    "ambulance", "ambul", "108",        # India national emergency
+    "ambulance", "ambul", "ecnalubma", "ecna", "lubma",
+    "108", "102",                       # India national emergency / ambulance
     "ems", "emergency", "rescue",
     "govt ambulance", "govt. ambulance",
 ]
@@ -40,13 +42,25 @@ OCR_MIN_PIXELS = 4000   # width * height
 
 # OCR performance throttling & caching
 OCR_MAX_DIM             = 640   # cap upscaled ROI longest edge (px)
-OCR_CACHE_TTL_FRAMES    = 8     # reuse OCR result for tracked boxes across N frames
+OCR_HIT_TTL_FRAMES      = 10    # reuse positive OCR matches for N frames
+OCR_MISS_TTL_FRAMES     = 2     # retry OCR misses quickly after N frames
 OCR_CACHE_IOU_THRESHOLD = 0.50  # minimum IoU to match a previous frame's OCR cache
 OCR_MAX_PER_FRAME       = 2     # max fresh Tesseract calls per frame
+
+# Temporal smoothing (label hysteresis)
+EMERGENCY_HOLD_FRAMES   = 4     # hold emergency label across brief score dips
 
 # ─────────────────────────────────────────────
 # Detection
 # ─────────────────────────────────────────────
+DETECTOR_BACKEND     = "ssd"       # "ssd" (TF Hub COCO) | "yolo" (custom Ultralytics model)
+YOLO_MODEL_PATH      = os.path.join(MODELS_DIR, "emergency_yolo.pt")
+YOLO_EMERGENCY_CLASSES = {
+    "ambulance": "ambulance",
+    "fire_truck": "fire_truck",
+    "firetruck": "fire_truck",
+    "fire truck": "fire_truck",
+}
 CONFIDENCE_THRESHOLD = 0.45   # minimum score to show a detection
 NMS_IOU_THRESHOLD    = 0.45   # IOU threshold for Non-Max Suppression
 INPUT_SIZE           = (320, 320)  # model input resolution
@@ -102,8 +116,8 @@ NEAR_WHITE_UPPER   = (180, 60,  255)
 YELLOW_LOWER = (18, 100, 100)
 YELLOW_UPPER = (38, 255, 255)
 
-# ── Blue (ambulance emergency lights — common in India, Europe) ──
-BLUE_LOWER = (100, 120,  70)
+# ── Blue (ambulance emergency lights / Star of Life) ──
+BLUE_LOWER = (95,  80,  50)
 BLUE_UPPER = (130, 255, 255)
 
 # ── Orange (Indian ambulance stripes – wider range to catch TATA/Maruti) ──
@@ -124,11 +138,11 @@ GREEN_CROSS_MAX_RATIO = 0.25   # ≤ 25 % green (ignore solid green vehicles)
 # ══════════════════════════════════════════════════════
 # PIXEL RATIO THRESHOLDS  (fraction of bounding-box area)
 # ══════════════════════════════════════════════════════
-RED_PIXEL_RATIO       = 0.05   # ≥ 5 % red
-WHITE_PIXEL_RATIO     = 0.15   # ≥15 % strict-white  (lowered – screen/photo shows less pure white)
-NEAR_WHITE_RATIO      = 0.25   # ≥25 % near-white
-YELLOW_PIXEL_RATIO    = 0.08   # ≥ 8 % yellow
-BLUE_PIXEL_RATIO      = 0.03   # ≥ 3 % blue
+RED_PIXEL_RATIO       = 0.02   # ≥ 2 % red (catches Battenburg checkers / cross / roof)
+WHITE_PIXEL_RATIO     = 0.12   # ≥12 % strict-white  (lowered – screen/photo shows less pure white)
+NEAR_WHITE_RATIO      = 0.20   # ≥20 % near-white
+YELLOW_PIXEL_RATIO    = 0.06   # ≥ 6 % yellow (fire stripes & ambulance yellow hood/checkers)
+BLUE_PIXEL_RATIO      = 0.008  # ≥ 0.8 % blue (Star of Life / lightbar)
 ORANGE_PIXEL_RATIO    = 0.03   # ≥ 3 % orange  (lowered – Indian ambulances)
 
 # ══════════════════════════════════════════════════════

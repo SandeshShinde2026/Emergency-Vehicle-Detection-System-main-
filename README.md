@@ -177,6 +177,19 @@ python main.py --confidence 0.50
 | `--output` | None | Save annotated video to this path (e.g., `output.avi`) |
 | `--no-display` | False | Disable GUI window (headless mode) |
 | `--confidence` | `0.45` | Minimum detection confidence (0.0–1.0) |
+| `--backend` | `ssd` | Detector backend: `ssd` (TF Hub) or `yolo` (custom Ultralytics model) |
+| `--model` | None | Custom SavedModel dir (`ssd`) or `.pt` weights path (`yolo`) |
+
+### Custom Fine-Tuned YOLO Model (Optional Accuracy Upgrade)
+
+For production traffic or varied lighting, you can fine-tune a dedicated YOLO model that detects `ambulance` and `fire_truck` directly without relying on color heuristics:
+
+```bash
+pip install ultralytics
+cp dataset.yaml.example dataset.yaml   # point to your YOLO-format dataset
+python train_yolo.py --data dataset.yaml --epochs 50 --device mps
+python main.py --backend yolo --model models/emergency_yolo.pt
+```
 
 **Controls:**
 - Press **Q** or **ESC** to quit
@@ -305,11 +318,13 @@ DeepLearningProject/
 │
 ├── main.py                  # Entry point – run this
 ├── config.py                # All configurable parameters
-├── detector.py              # SSD MobileNetV2 wrapper + inference
-├── emergency_classifier.py  # 9-feature + OCR emergency classifier
+├── detector.py              # SSD MobileNetV2 / optional YOLO inference
+├── emergency_classifier.py  # 9-feature + OCR + hysteresis emergency classifier
 ├── signal_controller.py     # Traffic signal FSM (RED ⇄ GREEN)
 ├── ui_renderer.py           # OpenCV drawing / HUD implementation
-├── download_model.py        # One-time model download helper
+├── download_model.py        # One-time SSD model download helper
+├── train_yolo.py            # Optional YOLO fine-tuning script
+├── dataset.yaml.example     # Sample YOLO dataset config
 ├── tests/                   # Unit tests
 │   └── test_system.py
 │
@@ -342,8 +357,10 @@ All parameters are defined in [config.py](config.py). Key settings:
 | `AMBULANCE_SCORE_THRESHOLD` | `0.30` | Minimum score to classify as ambulance |
 | `FIRETRUCK_SCORE_THRESHOLD` | `0.35` | Minimum score to classify as fire truck |
 | `OCR_MATCH_SCORE` | `0.98` | Score assigned when OCR keyword matches |
-| `OCR_CACHE_TTL_FRAMES` | `8` | Frames to reuse cached OCR results for tracked boxes |
+| `OCR_HIT_TTL_FRAMES` | `10` | Frames to reuse positive OCR matches for tracked boxes |
+| `OCR_MISS_TTL_FRAMES` | `2` | Frames before retrying OCR after a miss |
 | `OCR_MAX_PER_FRAME` | `2` | Maximum fresh Tesseract calls per frame |
+| `EMERGENCY_HOLD_FRAMES` | `4` | Frames to hold an emergency label across brief score dips |
 
 ### Color Detection Ranges (HSV)
 

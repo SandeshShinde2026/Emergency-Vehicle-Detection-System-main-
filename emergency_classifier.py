@@ -80,6 +80,8 @@ class EmergencyClassifier:
         self._ocr_calls_this_frame: int = 0
         # List of (box_px, frame_idx, cached_EmergencyResult_or_None)
         self._ocr_cache: List[Tuple[Tuple[int, int, int, int], int, Optional[EmergencyResult]]] = []
+        # List of (box_px, last_emergency_frame_idx, EmergencyResult) for label hysteresis
+        self._hysteresis_cache: List[Tuple[Tuple[int, int, int, int], int, EmergencyResult]] = []
         if _OCR_AVAILABLE and pytesseract is not None:
             pytesseract.pytesseract.tesseract_cmd = _resolve_tesseract_cmd()
 
@@ -87,21 +89,29 @@ class EmergencyClassifier:
         """Advance frame counter, reset per-frame OCR budget, and expire stale cache entries."""
         self._frame_idx += 1
         self._ocr_calls_this_frame = 0
-        ttl = max(1, getattr(config, "OCR_CACHE_TTL_FRAMES", 8))
+        hit_ttl  = max(1, getattr(config, "OCR_HIT_TTL_FRAMES", 10))
+        miss_ttl = max(1, getattr(config, "OCR_MISS_TTL_FRAMES", 2))
         self._ocr_cache = [
             entry for entry in self._ocr_cache
-            if (self._frame_idx - entry[1]) < ttl
+            if (self._frame_idx - entry[1]) < (hit_ttl if entry[2] is not None else miss_ttl)
+        ]
+        hold_frames = max(0, getattr(config, "EMERGENCY_HOLD_FRAMES", 4))
+        self._hysteresis_cache = [
+            entry for entry in self._hysteresis_cache
+            if (self._frame_idx - entry[1]) <= hold_frames
         ]
 
     def _lookup_ocr_cache(
         self, box_px: Tuple[int, int, int, int]
     ) -> Tuple[bool, Optional[EmergencyResult]]:
         """Return (cache_hit, cached_result) for a box matching a recent OCR check."""
-        ttl = max(1, getattr(config, "OCR_CACHE_TTL_FRAMES", 8))
+        hit_ttl    = max(1, getattr(config, "OCR_HIT_TTL_FRAMES", 10))
+        miss_ttl   = max(1, getattr(config, "OCR_MISS_TTL_FRAMES", 2))
         iou_thresh = getattr(config, "OCR_CACHE_IOU_THRESHOLD", 0.50)
         best_iou = 0.0
         best_entry = None
         for cached_box, frame_idx, cached_res in self._ocr_cache:
+            ttl = hit_ttl if cached_res is not None else miss_ttl
             if (self._frame_idx - frame_idx) >= ttl:
                 continue
             iou = _box_iou_px(box_px, cached_box)
@@ -112,12 +122,60 @@ class EmergencyClassifier:
             return True, best_entry
         return False, None
 
+    def _record_emergency_hold(
+        self, box_px: Tuple[int, int, int, int], result: EmergencyResult
+    ) -> None:
+        """Record an active emergency detection for temporal label hysteresis."""
+        iou_thresh = getattr(config, "OCR_CACHE_IOU_THRESHOLD", 0.50)
+        updated: List[Tuple[Tuple[int, int, int, int], int, EmergencyResult]] = []
+        replaced = False
+        for cached_box, f_idx, cached_res in self._hysteresis_cache:
+            if not replaced and _box_iou_px(box_px, cached_box) >= iou_thresh:
+                updated.append((box_px, self._frame_idx, result))
+                replaced = True
+            else:
+                updated.append((cached_box, f_idx, cached_res))
+        if not replaced:
+            updated.append((box_px, self._frame_idx, result))
+        self._hysteresis_cache = updated
+
+    def _lookup_emergency_hold(
+        self, box_px: Tuple[int, int, int, int]
+    ) -> Optional[EmergencyResult]:
+        """Return a recent emergency result if the box matches within EMERGENCY_HOLD_FRAMES."""
+        hold_frames = max(0, getattr(config, "EMERGENCY_HOLD_FRAMES", 4))
+        if hold_frames == 0:
+            return None
+        iou_thresh = getattr(config, "OCR_CACHE_IOU_THRESHOLD", 0.50)
+        best_iou = 0.0
+        best_res = None
+        for cached_box, frame_idx, cached_res in self._hysteresis_cache:
+            if (self._frame_idx - frame_idx) > hold_frames:
+                continue
+            iou = _box_iou_px(box_px, cached_box)
+            if iou >= iou_thresh and iou > best_iou:
+                best_iou = iou
+                best_res = cached_res
+        return best_res
+
     # ── public API ────────────────────────────────────────────────────
     def classify(
         self,
         frame_bgr: np.ndarray,
         det: Detection,
     ) -> EmergencyResult:
+
+        # ── PRIORITY 0: direct custom-model emergency prediction (e.g., fine-tuned YOLO) ──
+        emergency_hint = getattr(det, "emergency_hint", None)
+        if emergency_hint:
+            res = EmergencyResult(
+                is_emergency=True,
+                vehicle_type=emergency_hint,
+                score=det.score,
+                features={"ocr": "model_direct"},
+            )
+            self._record_emergency_hold(det.box_px, res)
+            return res
 
         x1, y1, x2, y2 = det.box_px
         w_box = x2 - x1
@@ -138,6 +196,7 @@ class EmergencyClassifier:
         cache_hit, cached_ocr = self._lookup_ocr_cache(det.box_px)
         if cache_hit:
             if cached_ocr is not None:
+                self._record_emergency_hold(det.box_px, cached_ocr)
                 return cached_ocr
         elif (
             _OCR_AVAILABLE
@@ -148,6 +207,7 @@ class EmergencyClassifier:
             ocr_result = self._ocr_check(roi, total)
             self._ocr_cache.append((det.box_px, self._frame_idx, ocr_result))
             if ocr_result is not None:
+                self._record_emergency_hold(det.box_px, ocr_result)
                 return ocr_result
 
         # ── PRIORITY 2: colour + structural scoring ───────────────────
@@ -167,13 +227,13 @@ class EmergencyClassifier:
         # Green medical cross (bounded ratio avoids solid-green normal cars)
         green_cross_r = self._colour_ratio(hsv, config.GREEN_CROSS_LOWER, config.GREEN_CROSS_UPPER, total)
 
-        # Normalise each colour feature to [0, 1]
-        white_feat      = _norm(white_r,      config.WHITE_PIXEL_RATIO,  hi=0.80)
-        near_white_feat = _norm(near_white_r, config.NEAR_WHITE_RATIO,   hi=0.85)
-        red_feat        = _norm(red_r,        config.RED_PIXEL_RATIO,    hi=0.60)
-        yellow_feat     = _norm(yellow_r,     config.YELLOW_PIXEL_RATIO, hi=0.60)
-        blue_feat       = _norm(blue_r,       config.BLUE_PIXEL_RATIO,   hi=0.40)
-        orange_feat     = _norm(orange_r,     config.ORANGE_PIXEL_RATIO, hi=0.40)
+        # Normalise each colour feature to [0, 1] with realistic vehicle-box ceilings
+        white_feat      = _norm(white_r,      config.WHITE_PIXEL_RATIO,  hi=0.50)
+        near_white_feat = _norm(near_white_r, config.NEAR_WHITE_RATIO,   hi=0.60)
+        red_feat        = _norm(red_r,        config.RED_PIXEL_RATIO,    hi=0.18)
+        yellow_feat     = _norm(yellow_r,     config.YELLOW_PIXEL_RATIO, hi=0.22)
+        blue_feat       = _norm(blue_r,       config.BLUE_PIXEL_RATIO,   hi=0.10)
+        orange_feat     = _norm(orange_r,     config.ORANGE_PIXEL_RATIO, hi=0.18)
         if config.GREEN_CROSS_MIN_RATIO <= green_cross_r <= config.GREEN_CROSS_MAX_RATIO:
             green_cross_feat = _norm(
                 green_cross_r,
@@ -182,12 +242,22 @@ class EmergencyClassifier:
             )
         else:
             green_cross_feat = 0.0
+
+        # Gate yellow credit on white body presence so solid yellow buses/taxis don't trigger ambulance
+        white_presence   = max(white_feat, near_white_feat)
+        yellow_amb_feat  = yellow_feat * white_presence
+        amb_stripe_feat  = min(1.0, orange_feat + 0.75 * yellow_amb_feat)
         amb_marking_feat = max(red_feat, green_cross_feat)
+        has_amb_marking  = (
+            amb_marking_feat > 0.0
+            or amb_stripe_feat > 0.0
+            or blue_feat > 0.0
+        )
 
         # ── Feature 7: edge density (reflective stripes) ──────────────
         edges     = cv2.Canny(gray, config.EDGE_CANNY_LOW, config.EDGE_CANNY_HIGH)
         edge_r    = float(np.count_nonzero(edges)) / total
-        edge_feat = _norm(edge_r, config.EDGE_DENSITY_AMBULANCE, hi=0.35)
+        edge_feat = _norm(edge_r, config.EDGE_DENSITY_AMBULANCE, hi=0.22)
 
         # ── Feature 8: brightness (V-channel) variance ────────────────
         bright_var      = float(np.var(hsv[:, :, 2].astype(np.float32)))
@@ -208,7 +278,7 @@ class EmergencyClassifier:
             config.AMB_W_NEAR_WHITE * near_white_feat  +
             config.AMB_W_RED        * amb_marking_feat +
             config.AMB_W_BLUE       * blue_feat        +
-            config.AMB_W_ORANGE     * orange_feat      +
+            config.AMB_W_ORANGE     * amb_stripe_feat  +
             config.AMB_W_EDGE       * edge_feat        +
             config.AMB_W_BRIGHTNESS * bright_feat_amb  +
             config.AMB_W_ASPECT     * asp_feat_amb     +
@@ -246,10 +316,19 @@ class EmergencyClassifier:
         amb_threshold = max(config.EMERGENCY_SCORE_THRESHOLD, config.AMBULANCE_SCORE_THRESHOLD)
         ft_threshold  = max(config.EMERGENCY_SCORE_THRESHOLD, config.FIRETRUCK_SCORE_THRESHOLD)
 
-        if amb_score >= amb_threshold and amb_score >= ft_score:
-            return EmergencyResult(True, "ambulance",  amb_score, features)
+        if has_amb_marking and amb_score >= amb_threshold and amb_score >= ft_score:
+            res = EmergencyResult(True, "ambulance", amb_score, features)
+            self._record_emergency_hold(det.box_px, res)
+            return res
         if ft_score >= ft_threshold and ft_score > amb_score:
-            return EmergencyResult(True, "fire_truck", ft_score,  features)
+            res = EmergencyResult(True, "fire_truck", ft_score, features)
+            self._record_emergency_hold(det.box_px, res)
+            return res
+
+        # ── PRIORITY 3: temporal hysteresis (prevent frame-to-frame flicker) ──
+        held = self._lookup_emergency_hold(det.box_px)
+        if held is not None:
+            return EmergencyResult(True, held.vehicle_type, max(held.score * 0.9, amb_score, ft_score), features)
 
         return EmergencyResult(False, "normal", max(amb_score, ft_score), features)
 
@@ -257,7 +336,7 @@ class EmergencyClassifier:
     @staticmethod
     def _ocr_check(roi: np.ndarray, area: int) -> "EmergencyResult | None":
         """
-        Run Tesseract on a pre-processed ROI crop.
+        Run Tesseract on a CLAHE-enhanced ROI crop.
         Returns EmergencyResult immediately if a keyword is found,
         or None to fall through to colour scoring.
         """
@@ -282,17 +361,19 @@ class EmergencyClassifier:
         else:
             enlarged = roi
 
-        # 2. Convert to grayscale + threshold to improve contrast
-        gray    = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
-        blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-        _, thresh = cv2.threshold(blurred, 0, 255,
-                                  cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        # 2. CLAHE local contrast enhancement preserves coloured lettering (e.g. red on white)
+        gray = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
+        if hasattr(cv2, "createCLAHE"):
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(gray)
+        else:
+            enhanced = gray
 
-        # 3. Run tesseract  (PSM 6 = uniform block of text)
+        # 3. Run tesseract (PSM 11 = sparse text across vehicle body)
         try:
             raw_text = pytesseract.image_to_string(
-                thresh,
-                config="--psm 6 --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 "
+                enhanced,
+                config="--psm 11 --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 "
             )
         except Exception:
             return None

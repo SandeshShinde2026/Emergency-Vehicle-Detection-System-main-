@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -32,29 +32,47 @@ class Detection:
     score: float
     box: tuple          # (y1, x1, y2, x2) normalised [0..1]
     box_px: tuple       # (x1, y1, x2, y2) in pixels on original frame
+    emergency_hint: Optional[str] = None  # direct class from custom YOLO model
 
 
 # ─────────────────────────────────────────────────────────────────────
 class VehicleDetector:
     """
-    Wraps SSD MobileNetV2 inference.
+    Wraps vehicle detection inference.
 
-    Loads the model from the local SavedModel directory if it exists,
-    otherwise downloads it from TF Hub and caches it locally.
+    Supports:
+      - "ssd":  COCO-trained SSD MobileNetV2 (TF Hub / local SavedModel)
+      - "yolo": Fine-tuned Ultralytics YOLO model (e.g. emergency_yolo.pt)
     """
 
-    def __init__(self) -> None:
+    _YOLO_VEHICLE_NAMES = {
+        "bicycle", "car", "motorcycle", "bus", "truck", "van",
+        "ambulance", "fire_truck", "firetruck", "fire truck",
+    }
+
+    def __init__(
+        self,
+        backend: Optional[str] = None,
+        model_path: Optional[str] = None,
+    ) -> None:
+        self.backend = (backend or getattr(config, "DETECTOR_BACKEND", "ssd")).lower()
+        self.model_path = model_path
         self._model = self._load_model()
-        print("[Detector] Model ready.")
+        print(f"[Detector] Model ready (backend={self.backend}).")
 
     # ── loading ───────────────────────────────────────────────────────
     def _load_model(self):
-        local_path = config.SAVED_MODEL_PATH
+        if self.backend == "yolo":
+            return self._load_yolo_model()
+        if self.backend != "ssd":
+            raise ValueError(f"Unsupported detector backend: {self.backend!r}. Use 'ssd' or 'yolo'.")
+
+        local_path = self.model_path or config.SAVED_MODEL_PATH
         if os.path.isdir(local_path):
             print(f"[Detector] Loading cached model from {local_path} …")
             model = tf.saved_model.load(local_path)
         else:
-            print(f"[Detector] Downloading SSD MobileNetV2 from TF Hub …")
+            print("[Detector] Downloading SSD MobileNetV2 from TF Hub …")
             model = hub.load(config.TF_HUB_MODEL_URL)
             print(f"[Detector] Saving model to {local_path} …")
             os.makedirs(config.MODELS_DIR, exist_ok=True)
@@ -62,13 +80,33 @@ class VehicleDetector:
             print("[Detector] Model saved.")
         return model
 
+    def _load_yolo_model(self):
+        try:
+            from ultralytics import YOLO
+        except ImportError as exc:
+            raise ImportError(
+                "YOLO backend requires 'ultralytics'. Install it with: pip install ultralytics"
+            ) from exc
+
+        weights_path = self.model_path or getattr(config, "YOLO_MODEL_PATH", "")
+        if not weights_path or not os.path.exists(weights_path):
+            raise FileNotFoundError(
+                f"YOLO weights not found at '{weights_path}'. "
+                "Train a model with train_yolo.py or pass --model path/to/best.pt."
+            )
+        print(f"[Detector] Loading YOLO weights from {weights_path} …")
+        return YOLO(weights_path)
+
     # ── inference ─────────────────────────────────────────────────────
     def detect(self, frame_bgr: np.ndarray) -> Tuple[List[Detection], float]:
         """
         Run inference on a single BGR frame (numpy uint8 HxWx3).
-        Resizes input to config.INPUT_SIZE, filters to vehicle classes,
-        and applies NMS using config.NMS_IOU_THRESHOLD.
         """
+        if self.backend == "yolo":
+            return self._detect_yolo(frame_bgr)
+        return self._detect_ssd(frame_bgr)
+
+    def _detect_ssd(self, frame_bgr: np.ndarray) -> Tuple[List[Detection], float]:
         h, w = frame_bgr.shape[:2]
 
         # Convert BGR → RGB, resize to configured model input size, add batch dim
@@ -115,6 +153,53 @@ class VehicleDetector:
                 score    = score,
                 box      = (y1_n, x1_n, y2_n, x2_n),
                 box_px   = (x1, y1, x2, y2),
+            ))
+
+        detections = _apply_nms(detections, config.NMS_IOU_THRESHOLD)
+        return detections, (t1 - t0)
+
+    def _detect_yolo(self, frame_bgr: np.ndarray) -> Tuple[List[Detection], float]:
+        h, w = frame_bgr.shape[:2]
+        t0 = time.perf_counter()
+        results = self._model.predict(
+            frame_bgr,
+            conf=config.CONFIDENCE_THRESHOLD,
+            iou=config.NMS_IOU_THRESHOLD,
+            verbose=False,
+        )
+        t1 = time.perf_counter()
+
+        detections: List[Detection] = []
+        if not results:
+            return detections, (t1 - t0)
+
+        res = results[0]
+        names = getattr(res, "names", None) or getattr(self._model, "names", {})
+        emergency_map = getattr(config, "YOLO_EMERGENCY_CLASSES", {})
+
+        for box in res.boxes:
+            cls_id = int(box.cls[0])
+            score = float(box.conf[0])
+            raw_label = str(names.get(cls_id, f"class_{cls_id}"))
+            norm_label = raw_label.strip().lower()
+
+            emergency_hint = emergency_map.get(norm_label)
+            if emergency_hint is None and norm_label not in self._YOLO_VEHICLE_NAMES:
+                continue
+
+            x1_f, y1_f, x2_f, y2_f = [float(v) for v in box.xyxy[0]]
+            x1 = max(0, int(x1_f))
+            y1 = max(0, int(y1_f))
+            x2 = min(w - 1, int(x2_f))
+            y2 = min(h - 1, int(y2_f))
+
+            detections.append(Detection(
+                class_id       = cls_id,
+                label          = raw_label,
+                score          = score,
+                box            = (y1 / max(h, 1), x1 / max(w, 1), y2 / max(h, 1), x2 / max(w, 1)),
+                box_px         = (x1, y1, x2, y2),
+                emergency_hint = emergency_hint,
             ))
 
         detections = _apply_nms(detections, config.NMS_IOU_THRESHOLD)

@@ -1,0 +1,14 @@
+# Example YOLO dataset configuration for train_yolo.py
+# Copy to dataset.yaml and update `path` to your local dataset directory.
+
+path: ./datasets/emergency_vehicles
+train: images/train
+val: images/val
+
+names:
+  0: car
+  1: truck
+  2: bus
+  3: motorcycle
+  4: ambulance
+  5: fire_truck

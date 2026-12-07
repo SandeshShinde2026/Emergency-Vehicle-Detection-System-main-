@@ -61,6 +61,14 @@ def parse_args() -> argparse.Namespace:
         "--confidence", type=float, default=None,
         help=f"Override detection confidence threshold (default: {config.CONFIDENCE_THRESHOLD})."
     )
+    parser.add_argument(
+        "--backend", choices=("ssd", "yolo"), default=None,
+        help=f"Detector backend: 'ssd' or 'yolo' (default: {config.DETECTOR_BACKEND})."
+    )
+    parser.add_argument(
+        "--model", default=None,
+        help="Optional path to custom SavedModel dir (ssd) or .pt weights (yolo)."
+    )
     return parser.parse_args()
 
 
@@ -112,7 +120,7 @@ def run(args: argparse.Namespace) -> None:
 
     # ── initialise components ─────────────────────────────────────────
     print("[main] Initialising components …")
-    detector   = VehicleDetector()
+    detector   = VehicleDetector(backend=args.backend, model_path=args.model)
     classifier = EmergencyClassifier()
     signal     = SignalController()
     renderer   = UIRenderer()
