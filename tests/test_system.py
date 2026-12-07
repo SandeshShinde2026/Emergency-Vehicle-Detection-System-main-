@@ -405,30 +405,35 @@ class DetectorAndClassifierTests(unittest.TestCase):
         self.assertEqual(config.YOLO_EMERGENCY_CLASSES["firetruck_on"], "fire_truck")
         self.assertEqual(config.YOLO_EMERGENCY_CLASSES["firetruck_off"], "fire_truck")
 
-        # Hybrid YOLO verification rejects normal dark car misclassified as firetruck_off
+        # Hybrid YOLO verification rejects normal dark car misclassified as firetruck_off when enabled
         clf_verify = self.classifier_mod.EmergencyClassifier()
         det_camaro = self.detector.Detection(
             2, "firetruck_off", 0.73, (0.1, 0.1, 0.5, 0.5), (100, 100, 260, 220),
             emergency_hint="fire_truck",
         )
-        with patch.object(clf_verify, "_colour_ratio", return_value=0.0):
-            clf_verify.begin_frame()
-            res_camaro = clf_verify.classify(frame, det_camaro)
-            self.assertFalse(res_camaro.is_emergency)
-            self.assertEqual(res_camaro.vehicle_type, "normal")
+        orig_verify = config.YOLO_VERIFY_WITH_CLASSIFIER
+        try:
+            config.YOLO_VERIFY_WITH_CLASSIFIER = True
+            with patch.object(clf_verify, "_colour_ratio", return_value=0.0):
+                clf_verify.begin_frame()
+                res_camaro = clf_verify.classify(frame, det_camaro)
+                self.assertFalse(res_camaro.is_emergency)
+                self.assertEqual(res_camaro.vehicle_type, "normal")
 
-        # Hybrid YOLO verification confirms real red fire truck
-        with patch.object(
-            clf_verify,
-            "_colour_ratio",
-            side_effect=lambda _h, l1, _u1, _t, lower2=None, upper2=None: (
-                0.35 if l1 == config.RED_LOWER1 else 0.0
-            ),
-        ):
-            clf_verify.begin_frame()
-            res_ft = clf_verify.classify(frame, det_camaro)
-            self.assertTrue(res_ft.is_emergency)
-            self.assertEqual(res_ft.vehicle_type, "fire_truck")
+            # Hybrid YOLO verification confirms real red fire truck
+            with patch.object(
+                clf_verify,
+                "_colour_ratio",
+                side_effect=lambda _h, l1, _u1, _t, lower2=None, upper2=None: (
+                    0.35 if l1 == config.RED_LOWER1 else 0.0
+                ),
+            ):
+                clf_verify.begin_frame()
+                res_ft = clf_verify.classify(frame, det_camaro)
+                self.assertTrue(res_ft.is_emergency)
+                self.assertEqual(res_ft.vehicle_type, "fire_truck")
+        finally:
+            config.YOLO_VERIFY_WITH_CLASSIFIER = orig_verify
 
         # Hysteresis holds emergency status when OCR/colour briefly drops on moved box
         clf_hold = self.classifier_mod.EmergencyClassifier()
@@ -445,6 +450,24 @@ class DetectorAndClassifierTests(unittest.TestCase):
             self.assertEqual(res_direct.vehicle_type, "ambulance")
         finally:
             config.YOLO_VERIFY_WITH_CLASSIFIER = orig_verify
+
+        # Multi-class YOLO normal vehicle (car/bus) bypasses colour heuristics when verify=False
+        clf_mc = self.classifier_mod.EmergencyClassifier()
+        det_mc_car = self.detector.Detection(
+            4, "car", 0.88, (0.1, 0.1, 0.5, 0.5), (100, 100, 260, 220),
+            emergency_hint=None,
+            from_multiclass_detector=True,
+        )
+        orig_verify2 = config.YOLO_VERIFY_WITH_CLASSIFIER
+        try:
+            config.YOLO_VERIFY_WITH_CLASSIFIER = False
+            with patch.object(clf_mc, "_colour_ratio", return_value=0.60):
+                clf_mc.begin_frame()
+                res_mc = clf_mc.classify(frame, det_mc_car)
+                self.assertFalse(res_mc.is_emergency)
+                self.assertEqual(res_mc.vehicle_type, "normal")
+        finally:
+            config.YOLO_VERIFY_WITH_CLASSIFIER = orig_verify2
 
         # Next frame without hint and zero colours stays held by hysteresis
         det_dip = self.detector.Detection(8, "truck", 0.70, (0.1, 0.1, 0.5, 0.5), (102, 102, 262, 222))

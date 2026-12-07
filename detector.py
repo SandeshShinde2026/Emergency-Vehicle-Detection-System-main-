@@ -31,6 +31,7 @@ class Detection:
     box: tuple          # (y1, x1, y2, x2) normalised [0..1]
     box_px: tuple       # (x1, y1, x2, y2) in pixels on original frame
     emergency_hint: Optional[str] = None  # direct class from custom YOLO model
+    from_multiclass_detector: bool = False  # True when model includes normal vehicle classes
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -187,6 +188,10 @@ class VehicleDetector:
         res = results[0]
         names = getattr(res, "names", None) or getattr(self._model, "names", {})
         emergency_map = getattr(config, "YOLO_EMERGENCY_CLASSES", {})
+        has_normal_classes = any(
+            str(n).strip().lower() in {"car", "truck", "bus", "motorcycle"}
+            for n in (names.values() if isinstance(names, dict) else names)
+        )
 
         for box in res.boxes:
             cls_id = int(box.cls[0])
@@ -205,12 +210,13 @@ class VehicleDetector:
             y2 = min(h - 1, int(y2_f))
 
             detections.append(Detection(
-                class_id       = cls_id,
-                label          = raw_label,
-                score          = score,
-                box            = (y1 / max(h, 1), x1 / max(w, 1), y2 / max(h, 1), x2 / max(w, 1)),
-                box_px         = (x1, y1, x2, y2),
-                emergency_hint = emergency_hint,
+                class_id                 = cls_id,
+                label                    = raw_label,
+                score                    = score,
+                box                      = (y1 / max(h, 1), x1 / max(w, 1), y2 / max(h, 1), x2 / max(w, 1)),
+                box_px                   = (x1, y1, x2, y2),
+                emergency_hint           = emergency_hint,
+                from_multiclass_detector = has_normal_classes,
             ))
 
         detections = _apply_nms(detections, config.NMS_IOU_THRESHOLD)

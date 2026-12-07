@@ -66,8 +66,8 @@ YOLO_EMERGENCY_CLASSES = {
     "fire truck": "fire_truck",
 }
 # When True, YOLO emergency predictions are verified by OCR / colour cues
-# (recommended if the YOLO dataset had no normal car/truck negative classes).
-YOLO_VERIFY_WITH_CLASSIFIER = True
+# (set False when using a multi-class YOLO model trained with normal cars/trucks).
+YOLO_VERIFY_WITH_CLASSIFIER = False
 YOLO_HINT_SCORE_BOOST        = 0.20
 FIRETRUCK_MIN_RED_RATIO      = 0.05   # require >=5% red pixels (or OCR) to confirm YOLO fire_truck
 CONFIDENCE_THRESHOLD = 0.45   # minimum score to show a detection

@@ -167,15 +167,23 @@ class EmergencyClassifier:
 
         # ── PRIORITY 0: direct custom-model prediction (when standalone YOLO is trusted) ──
         emergency_hint = getattr(det, "emergency_hint", None)
-        if emergency_hint and not getattr(config, "YOLO_VERIFY_WITH_CLASSIFIER", True):
-            res = EmergencyResult(
-                is_emergency=True,
-                vehicle_type=emergency_hint,
-                score=det.score,
-                features={"ocr": "model_direct"},
-            )
-            self._record_emergency_hold(det.box_px, res)
-            return res
+        if not getattr(config, "YOLO_VERIFY_WITH_CLASSIFIER", True):
+            if emergency_hint:
+                res = EmergencyResult(
+                    is_emergency=True,
+                    vehicle_type=emergency_hint,
+                    score=det.score,
+                    features={"ocr": "model_direct"},
+                )
+                self._record_emergency_hold(det.box_px, res)
+                return res
+            if getattr(det, "from_multiclass_detector", False):
+                return EmergencyResult(
+                    is_emergency=False,
+                    vehicle_type="normal",
+                    score=det.score,
+                    features={"ocr": "model_direct"},
+                )
 
         x1, y1, x2, y2 = det.box_px
         w_box = x2 - x1
