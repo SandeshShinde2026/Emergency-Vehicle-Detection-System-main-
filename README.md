@@ -432,7 +432,7 @@ python -c "import cv2; cap = cv2.VideoCapture(0); print('Camera OK' if cap.isOpe
 | **OCR Engine** | Tesseract OCR | 5.x |
 | **OCR Python Wrapper** | pytesseract | 0.3.10+ |
 | **Computer Vision** | OpenCV (cv2) | 4.9+ |
-| **Numerical Computing** | NumPy | 1.26+ |
+| **Numerical Computing** | NumPy | 2.0+ |
 | **Language** | Python | 3.12 |
 
 ### Model Details
@@ -441,7 +441,7 @@ python -c "import cv2; cap = cv2.VideoCapture(0); print('Camera OK' if cap.isOpe
 - **Training Dataset**: COCO 2017 (80 object classes)
 - **Input Size**: 320×320 pixels (configurable)
 - **Output**: Bounding boxes, class labels, confidence scores
-- **Classes Used**: Car (3), Motorcycle (4), Bus (6), Truck (8)
+- **Classes Used**: Bicycle (2), Car (3), Motorcycle (4), Bus (6), Truck (8)
 
 ---
 
