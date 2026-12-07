@@ -18,8 +18,6 @@ from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
-import tensorflow as tf
-import tensorflow_hub as hub
 
 import config
 
@@ -67,11 +65,22 @@ class VehicleDetector:
         if self.backend != "ssd":
             raise ValueError(f"Unsupported detector backend: {self.backend!r}. Use 'ssd' or 'yolo'.")
 
+        import tensorflow as tf
+
         local_path = self.model_path or config.SAVED_MODEL_PATH
         if os.path.isdir(local_path):
             print(f"[Detector] Loading cached model from {local_path} …")
             model = tf.saved_model.load(local_path)
         else:
+            try:
+                import tensorflow_hub as hub
+            except ModuleNotFoundError as exc:
+                if exc.name == "pkg_resources":
+                    raise ImportError(
+                        "tensorflow_hub requires 'pkg_resources' (from setuptools<72). "
+                        "Run: pip install 'setuptools<72'"
+                    ) from exc
+                raise
             print("[Detector] Downloading SSD MobileNetV2 from TF Hub …")
             model = hub.load(config.TF_HUB_MODEL_URL)
             print(f"[Detector] Saving model to {local_path} …")
@@ -107,6 +116,8 @@ class VehicleDetector:
         return self._detect_ssd(frame_bgr)
 
     def _detect_ssd(self, frame_bgr: np.ndarray) -> Tuple[List[Detection], float]:
+        import tensorflow as tf
+
         h, w = frame_bgr.shape[:2]
 
         # Convert BGR → RGB, resize to configured model input size, add batch dim
