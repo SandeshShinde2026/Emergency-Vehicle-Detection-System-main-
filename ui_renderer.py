@@ -87,6 +87,8 @@ class UIRenderer:
         if res.is_emergency:
             vehicle_name = res.vehicle_type.replace("_", " ").title()
             main_text = f"{vehicle_name} [{det.score:.0%}]"
+        elif getattr(det, "emergency_hint", None):
+            main_text = f"Vehicle [{det.score:.0%}]"
         else:
             main_text = f"{det.label.title()} [{det.score:.0%}]"
 

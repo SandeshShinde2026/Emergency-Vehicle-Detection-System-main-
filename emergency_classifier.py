@@ -165,9 +165,9 @@ class EmergencyClassifier:
         det: Detection,
     ) -> EmergencyResult:
 
-        # ── PRIORITY 0: direct custom-model emergency prediction (e.g., fine-tuned YOLO) ──
+        # ── PRIORITY 0: direct custom-model prediction (when standalone YOLO is trusted) ──
         emergency_hint = getattr(det, "emergency_hint", None)
-        if emergency_hint:
+        if emergency_hint and not getattr(config, "YOLO_VERIFY_WITH_CLASSIFIER", True):
             res = EmergencyResult(
                 is_emergency=True,
                 vehicle_type=emergency_hint,
@@ -295,6 +295,20 @@ class EmergencyClassifier:
             config.FT_W_DUAL_ZONE  * dual_feat
         )
 
+        # ── Hybrid YOLO hint boost & physical verification ────────────
+        yolo_boost = getattr(config, "YOLO_HINT_SCORE_BOOST", 0.20)
+        amb_yolo_ok = True
+        ft_yolo_ok  = True
+        if emergency_hint == "ambulance":
+            amb_score = min(1.0, amb_score + yolo_boost)
+            amb_yolo_ok = (
+                (white_r >= config.WHITE_PIXEL_RATIO or near_white_r >= config.NEAR_WHITE_RATIO)
+                and has_amb_marking
+            )
+        elif emergency_hint == "fire_truck":
+            ft_score = min(1.0, ft_score + yolo_boost)
+            ft_yolo_ok = red_r >= getattr(config, "FIRETRUCK_MIN_RED_RATIO", 0.05)
+
         features = {
             "white":       round(white_r,       3),
             "near_white":  round(near_white_r,  3),
@@ -316,11 +330,11 @@ class EmergencyClassifier:
         amb_threshold = max(config.EMERGENCY_SCORE_THRESHOLD, config.AMBULANCE_SCORE_THRESHOLD)
         ft_threshold  = max(config.EMERGENCY_SCORE_THRESHOLD, config.FIRETRUCK_SCORE_THRESHOLD)
 
-        if has_amb_marking and amb_score >= amb_threshold and amb_score >= ft_score:
+        if has_amb_marking and amb_yolo_ok and amb_score >= amb_threshold and amb_score >= ft_score:
             res = EmergencyResult(True, "ambulance", amb_score, features)
             self._record_emergency_hold(det.box_px, res)
             return res
-        if ft_score >= ft_threshold and ft_score > amb_score:
+        if ft_yolo_ok and ft_score >= ft_threshold and ft_score > amb_score:
             res = EmergencyResult(True, "fire_truck", ft_score, features)
             self._record_emergency_hold(det.box_px, res)
             return res
